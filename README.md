@@ -63,7 +63,7 @@ The node never sends a batch twice, so it never duplicates rows; a flow that res
 
 ### Buffer
 
-Rows wait in memory, per database and measurement, until *Batch size* rows are buffered or *Flush every* has passed. When the buffer is full the oldest message is dropped and fails (or new messages are rejected). A message larger than one batch can fail after some of its batches were stored; `msg.arc.written` says how many of its rows Arc already has, so a resend flow can skip them. Size it as rows per second × the longest Arc outage you want to ride out. When a flow is stopped or redeployed, buffered rows are flushed within the node close timeout; whatever is left fails its messages.
+Rows wait in memory, per database and measurement, until *Batch size* rows are buffered or *Flush every* has passed. After Arc refuses a batch as too large and the node has split it, that measurement keeps the batch size Arc accepted; after every 8 to 64 full batches accepted at that size it tries one twice as large, up to *Batch size*, so smaller rows or a raised limit are picked up. The size is forgotten when a flush finds nothing buffered or being sent for that measurement, and when a single row is refused on its own. When the buffer is full the oldest message is dropped and fails (or new messages are rejected). A message larger than one batch can fail after some of its batches were stored; `msg.arc.written` says how many of its rows Arc already has, so a resend flow can skip them. Size it as rows per second × the longest Arc outage you want to ride out. When a flow is stopped or redeployed, buffered rows are flushed within the node close timeout; whatever is left fails its messages.
 
 ## Querying
 
