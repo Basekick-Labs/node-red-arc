@@ -92,8 +92,10 @@ test('413 splits the batch until it fits', async () => {
   await writer.close(100);
 });
 
-// The 400s Arc 26.09.4 answered in a live run with server.max_payload_size at
-// 64KB and 1MB: gzip, then zstd (the node's default on Node.js with zstd).
+// The 400s Arc 26.09.4 answers when a compressed batch expands past
+// server.max_payload_size: gzip (any limit; the size in the text is the
+// limit's), then zstd under a 2 MB limit (the node's default on Node.js with
+// zstd); from 2 MB up zstd answers like gzip.
 for (const error of [
   'Invalid gzip compression: decompressed payload exceeds 2MB limit',
   'Invalid zstd compression: failed to decompress zstd: decompressed size exceeds configured limit',
