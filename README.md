@@ -55,7 +55,7 @@ The node resends a batch only when Arc says nothing was stored:
 | 401 | pauses the node and checks the token every 60 s |
 | 403 `Permission denied: write required` (the token has no `write` permission) | pauses the node and checks every 60 s until the token has `write` or `admin` |
 | 403 `access denied` for one database and measurement (Arc RBAC) | reports that batch; other measurements keep writing |
-| 413 or Arc's compressed-payload decompression limit (400) | splits the batch and resends the halves |
+| 413, or 400 from a compressed batch over Arc's `server.max_payload_size` once decompressed (Arc before 27.01.1; 27.01.1 answers 413) | splits the batch and resends the halves; a single row still over the limit is reported |
 | 400 `partial write` (Arc 27.01.1 and later) | reports the batch; most of its rows *were* stored, `msg.arc.partial` is true and `msg.arc.dropped` says how many were not |
 | anything else (400, 500, 502, 504, a reset or timeout after sending, any 503 from Arc before 27.01.1) | reports the batch to Catch nodes, never resends |
 
