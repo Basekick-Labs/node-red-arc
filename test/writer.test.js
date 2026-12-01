@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { decode } = require('@msgpack/msgpack');
-const { Writer, GROW_AFTER_MIN } = require('../lib/writer');
+const { Writer, GROW_AFTER_MIN, GROW_AFTER_MAX } = require('../lib/writer');
 const { RowTyper } = require('../lib/rows');
 
 function setup(opts, responder) {
@@ -294,6 +294,20 @@ test('one oversized row fails alone and the rows after it go at full size again'
   }
 });
 
+test('an oversized row at the end of a batch does not leave the key at the sizes learned around it', async () => {
+  const { writer, posts, send } = setup({ batchSize: 8, flushIntervalMs: 60000 }, (_, d) => (d.columns.a.includes(8) ? tooLarge() : ok()));
+  try {
+    const results = await within(Promise.all([send(rowsOf(1, 7)), send({ a: 8 }), send(rowsOf(9, 16))]));
+    assert.strictEqual(results[0], null);
+    assert.match(results[1].message, /413/);
+    assert.strictEqual(results[2], null);
+    // 1 row fit on the way down, but the rows after the bad one go at 8.
+    assert.deepStrictEqual(sizes(posts), [8, 4, 4, 2, 2, 1, 1, 8, 8]);
+  } finally {
+    await writer.close(100);
+  }
+});
+
 test('partial batches and resends do not move the kept size', async () => {
   let fence = false;
   const { writer, posts, send } = setup({ batchSize: 8, flushIntervalMs: 60000 }, (_, d) => {
@@ -362,6 +376,55 @@ test('a refusal at the kept size starts the count of good batches over', async (
     assert.strictEqual(await within(send(rowsOf(100, 2))), null);
     assert.strictEqual(await within(send(rowsOf(200, 2))), null);
     assert.deepStrictEqual(sizes(posts), [2, 1, 1, 1, 1]);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('with an odd batchSize a refused probe at the cap goes back to the size that fit', async () => {
+  const { writer, posts, send } = setup({ batchSize: 5, flushIntervalMs: 60000 }, (_, d) => (d.columns.a.length > 4 ? tooLarge() : ok()));
+  try {
+    assert.strictEqual(await within(send(rowsOf(1, 2 * GROW_AFTER_MIN + 4 * GROW_AFTER_MIN + 4 * 2 * GROW_AFTER_MIN))), null);
+    // 5 refused, 2 fits; probe 4 fits; the probe is capped at batchSize 5,
+    // refused, and the key goes back to 4, not to floor(5 / 2).
+    assert.deepStrictEqual(sizes(posts), [5, ...times(GROW_AFTER_MIN, 2), ...times(GROW_AFTER_MIN, 4), 5, ...times(2 * GROW_AFTER_MIN, 4)]);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('refused probes back off up to GROW_AFTER_MAX good batches apart', async () => {
+  const { writer, posts, send } = setup({ batchSize: 8, flushIntervalMs: 60000 }, (_, d) => (d.columns.a.length > 2 ? tooLarge() : ok()));
+  try {
+    const gaps = [];
+    for (let g = GROW_AFTER_MIN; g < GROW_AFTER_MAX; g *= 2) gaps.push(g);
+    gaps.push(GROW_AFTER_MAX, GROW_AFTER_MAX);
+    const total = gaps.reduce((a, b) => a + b, 0);
+    assert.strictEqual(await within(send(rowsOf(1, 2 * total + 4))), null);
+    const expected = [8, 4];
+    gaps.forEach((g, i) => { if (i) expected.push(4); expected.push(...times(g, 2)); });
+    expected.push(4, 2, 2); // still GROW_AFTER_MAX apart, not twice that
+    assert.deepStrictEqual(sizes(posts), expected);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('a probe that gets a fenced 503 is resent at the size that fit', async () => {
+  let fence = false;
+  const { writer, posts, send } = setup({ batchSize: 8, flushIntervalMs: 60000 }, (_, d) => {
+    if (fence) {
+      fence = false;
+      return { status: 503, headers: { 'x-arc-ingest-fenced': '1', 'retry-after': '0' }, body: Buffer.alloc(0) };
+    }
+    return d.columns.a.length > 2 ? tooLarge() : ok();
+  });
+  try {
+    assert.strictEqual(await within(send(rowsOf(1, 2 * GROW_AFTER_MIN))), null);
+    fence = true;
+    posts.length = 0;
+    assert.strictEqual(await within(send(rowsOf(100, 4))), null);
+    assert.deepStrictEqual(sizes(posts), [4, 2, 2]);
   } finally {
     await writer.close(100);
   }
