@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { decode } = require('@msgpack/msgpack');
-const { Writer } = require('../lib/writer');
+const { Writer, GROW_AFTER_MIN } = require('../lib/writer');
 const { RowTyper } = require('../lib/rows');
 
 function setup(opts, responder) {
@@ -85,11 +85,14 @@ test('ambiguous transport error is reported; connect refused is resent', async (
 
 test('413 splits the batch until it fits', async () => {
   const { writer, posts, send } = setup({ flushIntervalMs: 50 }, (_, d) => (d.columns.a.length > 2 ? { status: 413, headers: {}, body: Buffer.alloc(0) } : ok()));
-  const err = await send([{ a: 1 }, { a: 2 }, { a: 3 }, { a: 4 }, { a: 5 }]);
-  assert.strictEqual(err, null);
-  const written = posts.filter((p) => p.decoded.columns.a.length <= 2).flatMap((p) => p.decoded.columns.a);
-  assert.deepStrictEqual(written, [1, 2, 3, 4, 5]);
-  await writer.close(100);
+  try {
+    const err = await send([{ a: 1 }, { a: 2 }, { a: 3 }, { a: 4 }, { a: 5 }]);
+    assert.strictEqual(err, null);
+    const written = posts.filter((p) => p.decoded.columns.a.length <= 2).flatMap((p) => p.decoded.columns.a);
+    assert.deepStrictEqual(written, [1, 2, 3, 4, 5]);
+  } finally {
+    await writer.close(100);
+  }
 });
 
 test('401 pauses and resumes after the auth probe succeeds', async () => {
@@ -237,4 +240,129 @@ test('a message failing after some of its batches were stored reports how many',
   assert.ok(err);
   assert.strictEqual(err.written, 2);
   await writer.close(100);
+});
+
+// #14: after a split the key keeps the size Arc accepted. These tests use a
+// flush interval no test reaches, so every request comes from the writer
+// itself, never from a tick.
+const tooLarge = () => ({ status: 413, headers: {}, body: Buffer.alloc(0) });
+const sizes = (posts) => posts.map((p) => p.decoded.columns.a.length);
+const rowsOf = (from, n) => Array.from({ length: n }, (_, i) => ({ a: from + i }));
+const within = (p, ms = 2000) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`not settled within ${ms} ms`)), ms))]);
+const times = (n, v) => Array(n).fill(v);
+
+test('after a split the rest of the queue goes at the size that fit (limit fits a quarter of the batch)', async () => {
+  const { writer, posts, send } = setup({ batchSize: 8, flushIntervalMs: 60000 }, (_, d) => (d.columns.a.length > 2 ? tooLarge() : ok()));
+  try {
+    assert.strictEqual(await within(send(rowsOf(1, 32))), null);
+    // 8 and 4 refused, then 2 at a time; after GROW_AFTER_MIN good batches one
+    // probe at 4 is refused and the size stays at 2.
+    assert.deepStrictEqual(sizes(posts), [8, 4, ...times(GROW_AFTER_MIN, 2), 4, ...times(16 - GROW_AFTER_MIN, 2)]);
+    assert.deepStrictEqual(posts.filter((p) => p.decoded.columns.a.length <= 2).flatMap((p) => p.decoded.columns.a), rowsOf(1, 32).map((r) => r.a));
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('the kept size grows back by doubling, up to batchSize, once Arc takes more', async () => {
+  let limit = 2;
+  const { writer, posts, send } = setup({ batchSize: 8, flushIntervalMs: 60000 }, (_, d) => (d.columns.a.length > limit ? tooLarge() : ok()));
+  try {
+    assert.strictEqual(await within(send(rowsOf(1, 2 * (GROW_AFTER_MIN - 1)))), null);
+    assert.deepStrictEqual(sizes(posts), [8, 4, ...times(GROW_AFTER_MIN - 1, 2)]);
+    limit = Infinity;
+    posts.length = 0;
+    // The size survives between messages while the key is in use.
+    assert.strictEqual(await within(send(rowsOf(100, 2 + 4 * GROW_AFTER_MIN))), null);
+    assert.strictEqual(await within(send(rowsOf(200, 16))), null);
+    assert.deepStrictEqual(sizes(posts), [2, ...times(GROW_AFTER_MIN, 4), 8, 8]);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('one oversized row fails alone and the rows after it go at full size again', async () => {
+  const { writer, posts, send } = setup({ batchSize: 8, flushIntervalMs: 60000 }, (_, d) => (d.columns.a.includes(5) ? tooLarge() : ok()));
+  try {
+    const results = await within(Promise.all([send(rowsOf(1, 4)), send({ a: 5 }), send(rowsOf(6, 16))]));
+    assert.strictEqual(results[0], null);
+    assert.match(results[1].message, /413/);
+    assert.strictEqual(results[2], null);
+    assert.deepStrictEqual(sizes(posts), [8, 4, 4, 2, 1, 8, 8]);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('partial batches and resends do not move the kept size', async () => {
+  let fence = false;
+  const { writer, posts, send } = setup({ batchSize: 8, flushIntervalMs: 60000 }, (_, d) => {
+    if (fence) {
+      fence = false;
+      return { status: 503, headers: { 'x-arc-ingest-fenced': '1', 'retry-after': '0' }, body: Buffer.alloc(0) };
+    }
+    return d.columns.a.length > 2 ? tooLarge() : ok();
+  });
+  try {
+    // One good batch short of a probe.
+    assert.strictEqual(await within(send(rowsOf(1, 2 * (GROW_AFTER_MIN - 1)))), null);
+    // A partial batch (1 row, flushed) is not evidence that 2 fits.
+    const one = send({ a: 100 });
+    writer.flush();
+    assert.strictEqual(await within(one), null);
+    // A fenced 503 is resent at the same size and does not reset the streak.
+    fence = true;
+    assert.strictEqual(await within(send(rowsOf(200, 2))), null);
+    posts.length = 0;
+    // That was the last good batch before the probe: 4 is tried, refused, split.
+    assert.strictEqual(await within(send(rowsOf(300, 4))), null);
+    assert.deepStrictEqual(sizes(posts), [4, 2, 2]);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('a key that drains starts over at batchSize', async () => {
+  const { writer, posts, send } = setup({ batchSize: 8, flushIntervalMs: 20 }, (_, d) => (d.columns.a.length > 2 ? tooLarge() : ok()));
+  try {
+    assert.strictEqual(await within(send(rowsOf(1, 8))), null);
+    for (let i = 0; i < 50 && writer.keys.size; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(writer.keys.size, 0);
+    posts.length = 0;
+    assert.strictEqual(await within(send(rowsOf(10, 8))), null);
+    assert.deepStrictEqual(sizes(posts), [8, 4, 2, 2, 2, 2]);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('a refused probe waits twice as long for the next one; a good probe shortens the wait again', async () => {
+  let limit = 2;
+  const { writer, posts, send } = setup({ batchSize: 8, flushIntervalMs: 60000 }, (_, d) => (d.columns.a.length > limit ? tooLarge() : ok()));
+  try {
+    assert.strictEqual(await within(send(rowsOf(1, 2 * 3 * GROW_AFTER_MIN))), null);
+    assert.deepStrictEqual(sizes(posts), [8, 4, ...times(GROW_AFTER_MIN, 2), 4, ...times(2 * GROW_AFTER_MIN, 2)]);
+    limit = Infinity;
+    posts.length = 0;
+    assert.strictEqual(await within(send(rowsOf(100, 4 * GROW_AFTER_MIN))), null);
+    assert.strictEqual(await within(send(rowsOf(200, 16))), null);
+    assert.deepStrictEqual(sizes(posts), [...times(GROW_AFTER_MIN, 4), 8, 8]);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('a refusal at the kept size starts the count of good batches over', async () => {
+  let limit = 2;
+  const { writer, posts, send } = setup({ batchSize: 8, flushIntervalMs: 60000 }, (_, d) => (d.columns.a.length > limit ? tooLarge() : ok()));
+  try {
+    assert.strictEqual(await within(send(rowsOf(1, 2 * (GROW_AFTER_MIN - 1)))), null);
+    limit = 1;
+    posts.length = 0;
+    assert.strictEqual(await within(send(rowsOf(100, 2))), null);
+    assert.strictEqual(await within(send(rowsOf(200, 2))), null);
+    assert.deepStrictEqual(sizes(posts), [2, 1, 1, 1, 1]);
+  } finally {
+    await writer.close(100);
+  }
 });
