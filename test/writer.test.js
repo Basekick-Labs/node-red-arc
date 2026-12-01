@@ -95,6 +95,43 @@ test('413 splits the batch until it fits', async () => {
   }
 });
 
+// The 400s Arc 26.09.4 answers when a compressed batch expands past
+// server.max_payload_size: gzip (any limit; the size in the text is the
+// limit's), then zstd under a 2 MB limit (the node's default on Node.js with
+// zstd); from 2 MB up zstd answers like gzip.
+for (const error of [
+  'Invalid gzip compression: decompressed payload exceeds 2MB limit',
+  'Invalid zstd compression: failed to decompress zstd: decompressed size exceeds configured limit',
+  'Invalid zstd compression: failed to decompress zstd: window size exceeded',
+]) {
+  test(`Arc decompressed-size 400 splits the batch until it fits (${error})`, async () => {
+    const { writer, posts, send } = setup({ flushIntervalMs: 50 }, (_, d) => (d.columns.a.length > 2
+      ? { status: 400, headers: {}, body: Buffer.from(JSON.stringify({ error })) }
+      : ok()));
+    try {
+      const err = await send([{ a: 1 }, { a: 2 }, { a: 3 }, { a: 4 }, { a: 5 }]);
+      assert.strictEqual(err, null);
+      const written = posts.filter((p) => p.decoded.columns.a.length <= 2).flatMap((p) => p.decoded.columns.a);
+      assert.deepStrictEqual(written, [1, 2, 3, 4, 5]);
+    } finally {
+      await writer.close(100);
+    }
+  });
+}
+
+test('a single row over the decompressed-size limit fails instead of splitting forever', async () => {
+  const { writer, posts, send } = setup({ flushIntervalMs: 50 }, () => (
+    { status: 400, headers: {}, body: Buffer.from('{"error":"Invalid zstd compression: failed to decompress zstd: decompressed size exceeds configured limit"}') }));
+  try {
+    const err = await send([{ a: 1 }]);
+    assert.ok(err);
+    assert.match(err.message, /decompressed size exceeds configured limit/);
+    assert.strictEqual(posts.length, 1);
+  } finally {
+    await writer.close(100);
+  }
+});
+
 test('401 pauses and resumes after the auth probe succeeds', async () => {
   let authOk = false;
   const { writer, posts, send } = setup({ authProbeMs: 30, authProbe: async () => authOk }, () => (authOk ? ok() : { status: 401, headers: {}, body: Buffer.alloc(0) }));
