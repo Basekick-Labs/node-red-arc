@@ -14,11 +14,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 18: the lowest version package.json "engines" allows; 26: current.
+        # 18: latest 18.x (package.json "engines" floor is 18.5); 26: current.
         node: ['18', '26']
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
