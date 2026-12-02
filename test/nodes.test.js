@@ -86,6 +86,7 @@ function fakeArc() {
       res.end();
     });
   });
+  servers.add(srv);
   return new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve({ srv, state, querySeen, queryClosed, url: `http://127.0.0.1:${srv.address().port}` })));
 }
 
@@ -102,8 +103,16 @@ function flow(url, writeCfg) {
 
 const nodes = [serverNode, writeNode, queryNode, require('@node-red/nodes/core/common/24-complete.js'), require('@node-red/nodes/core/common/25-catch.js')];
 
+// Fake servers are closed after every test, pass or fail, so a failing test
+// does not keep the file alive.
+const servers = new Set();
 test.afterEach(async () => {
   await helper.unload();
+  for (const srv of servers) {
+    srv.close();
+    if (srv.closeAllConnections) srv.closeAllConnections();
+  }
+  servers.clear();
 });
 
 test('arc-write: Complete fires after the 204, and the body is typed msgpack', async () => {
@@ -313,9 +322,39 @@ test('test connection: says that RBAC team roles decide on Arc 27.01.1 and later
   await helper.load(nodes, [{ id: 's1', type: 'arc-server', url: arc.url }], { s1: { token: 'good' } });
   const res = (await helper.request().post('/arc-server/test').send({ id: 's1', url: arc.url, token: 'good' })).body;
   assert.strictEqual(res.ok, true);
-  assert.strictEqual(res.message, 'Connected. Token permissions: read (missing write). On Arc 27.01.1 and later, if the token is in an RBAC team, its team roles decide instead.');
+  assert.strictEqual(res.message, 'Connected. Token permissions: read (missing write). On Arc 27.01.1 and later, if the token is in an RBAC team and lacks admin, its team roles decide instead.');
   arc.state.authBody = { valid: true, permissions: ['read', 'write'] };
   const both = (await helper.request().post('/arc-server/test').send({ id: 's1', url: arc.url, token: 'good' })).body;
-  assert.strictEqual(both.message, 'Connected. Token permissions: read, write. On Arc 27.01.1 and later, if the token is in an RBAC team, its team roles decide instead.');
+  assert.strictEqual(both.message, 'Connected. Token permissions: read, write. On Arc 27.01.1 and later, if the token is in an RBAC team and lacks admin, its team roles decide instead.');
   arc.srv.close();
+});
+
+test('arc-write: the probe names the database of the refused batch, not the node default', async () => {
+  const arc = await fakeArc();
+  arc.state.door = DOOR_403;
+  arc.state.holdEmptyAt = 1;
+  await helper.load(nodes, flow(arc.url, { _authProbeMs: 30 }), { s1: { token: 'good' } });
+  helper.getNode('w1').receive({ payload: { v: 1 }, database: 'other' });
+  await until(() => arc.state.emptyWrites.length === 1);
+  assert.strictEqual(arc.state.writes[0].db, 'other');
+  assert.strictEqual(arc.state.emptyWrites[0].db, 'other');
+  arc.state.releaseHeld();
+});
+
+test('arc-server: the probe waits at most 10 s, or the server timeout if shorter', async () => {
+  await helper.load(nodes, [
+    { id: 's1', type: 'arc-server', url: 'http://127.0.0.1:1', timeoutMs: 120000 },
+    { id: 's2', type: 'arc-server', url: 'http://127.0.0.1:1', timeoutMs: 3000 },
+  ]);
+  for (const [id, expected] of [['s1', 10000], ['s2', 3000]]) {
+    const server = helper.getNode(id);
+    let seen;
+    server.request = (opts) => { seen = opts; return Promise.resolve({ status: 400, headers: {}, body: Buffer.alloc(0) }); };
+    await server.probeWrite('plant');
+    assert.strictEqual(seen.timeoutMs, expected, id);
+    assert.strictEqual(seen.method, 'POST');
+    assert.strictEqual(seen.path, '/api/v1/write/msgpack');
+    assert.strictEqual(seen.body.length, 0);
+    assert.strictEqual(seen.headers['x-arc-database'], 'plant');
+  }
 });

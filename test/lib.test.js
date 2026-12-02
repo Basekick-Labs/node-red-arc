@@ -195,7 +195,9 @@ test('probe classification: resume only when the empty write got past the permis
     [403, '{"error":"access denied: no write permission for plant.boiler"}', '403 access denied: no write permission for plant.boiler'],
     [403, '', '403 forbidden'],
     [404, '', '404'],
-    [405, 'Method Not Allowed', '405 Method Not Allowed'],
+    [405, 'Method Not Allowed', '405'],
+    [502, '<html><body>Bad gateway, request id 7f3a9c</body></html>', '502'],
+    [403, '{"error":"' + 'x'.repeat(400) + '"}', '403 ' + 'x'.repeat(200)],
     [413, '', '413'],
     [500, '{"error":"x"}', '500 x'],
     [502, '', '502'],
@@ -211,6 +213,8 @@ test('probe classification: resume only when the empty write got past the permis
   assert.deepStrictEqual(net('ECONNREFUSED', false), { resume: false, reason: 'ECONNREFUSED' });
   assert.deepStrictEqual(net('ETIMEDOUT', true), { resume: false, reason: 'ETIMEDOUT' });
   assert.deepStrictEqual(classifyProbe({ error: new Error('no code') }), { resume: false, reason: 'no code' });
+  assert.deepStrictEqual(classifyProbe(undefined), { resume: false, reason: 'no answer' });
+  assert.deepStrictEqual(classifyProbe(true), { resume: false, reason: 'no answer' });
 });
 
 test('columns named after Object.prototype members are ordinary columns', () => {

@@ -60,7 +60,7 @@ The node resends a batch only when Arc says nothing was stored:
 | 400 `partial write` (Arc 27.01.1 and later) | reports the batch; most of its rows *were* stored, `msg.arc.partial` is true and `msg.arc.dropped` says how many were not |
 | anything else (400, 500, 502, 504, a reset or timeout after sending, any 503 from Arc before 27.01.1) | reports the batch to Catch nodes, never resends |
 
-Arc checks the token before it reads a batch, so a batch refused with 401 or 403 `Permission denied` was not stored; it stays buffered and is sent after the pause, unless the buffer overflows or the flow stops first. The empty write stores nothing either. The node never resends a batch Arc may have stored, so it never duplicates rows; a flow that resends failed messages from a Catch node can, so use `msg.arc.written` to skip rows Arc already has. On Arc releases before 27.01.1 a server-side failure cannot be told apart from "stored", so it is reported instead of retried.
+Arc checks the token before it reads a batch, so a batch refused with 401 or 403 `Permission denied` was not stored; it stays buffered and is sent after the pause, unless the buffer overflows or the flow stops first. Fix the token in Arc and the node resumes on its own; entering a new token in the server node redeploys the flow, and rows still held then fail to Catch like any rows buffered at a redeploy. The empty write stores nothing either. The node never resends a batch Arc may have stored, so it never duplicates rows; a flow that resends failed messages from a Catch node can, so use `msg.arc.written` to skip rows Arc already has. On Arc releases before 27.01.1 a server-side failure cannot be told apart from "stored", so it is reported instead of retried.
 
 ### Buffer
 

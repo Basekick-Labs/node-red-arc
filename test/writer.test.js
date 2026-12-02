@@ -6,6 +6,15 @@ const { decode } = require('@msgpack/msgpack');
 const { Writer, GROW_AFTER_MIN, GROW_AFTER_MAX } = require('../lib/writer');
 const { RowTyper } = require('../lib/rows');
 
+// Every writer a test makes is closed after it, pass or fail: a test that
+// throws before its own close() must fail, not keep the file alive on the
+// flush interval.
+const writers = new Set();
+test.afterEach(async () => {
+  for (const w of writers) if (!w.closed) await w.close(50);
+  writers.clear();
+});
+
 function setup(opts, responder) {
   const posts = [];
   const typer = new RowTyper({});
@@ -18,6 +27,7 @@ function setup(opts, responder) {
       return responder(posts.length, decoded);
     },
   }, opts));
+  writers.add(writer);
   const send = (payload, extra) => new Promise((resolve) => {
     const msg = Object.assign({ payload }, extra);
     const t = typer.type(msg, { measurement: 'm', database: 'db' });

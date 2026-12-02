@@ -178,11 +178,11 @@ module.exports = function (RED) {
       res.json({
         ok: true,
         // On Arc 27.01.1 and later the roles of a token's RBAC teams decide
-        // what it may do, whatever this list says; /auth/verify shows only
-        // the token's own list.
+        // what it may do, whatever this list says, unless the list has admin
+        // (rbac_manager.go hasCoarseAdmin); /auth/verify shows only the list.
         message: `Connected. Token permissions: ${list.join(', ') || 'unknown'}` +
           (missing.length ? ` (missing ${missing.join(' and ')})` : '') +
-          '. On Arc 27.01.1 and later, if the token is in an RBAC team, its team roles decide instead.',
+          '. On Arc 27.01.1 and later, if the token is in an RBAC team and lacks admin, its team roles decide instead.',
       });
     } catch (err) {
       res.json({ ok: false, message: `Cannot reach ${url}: ${err.code || err.message}` });
