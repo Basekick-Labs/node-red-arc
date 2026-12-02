@@ -14,7 +14,10 @@ helper.init(require.resolve('node-red'));
 
 // A fake Arc: records writes, answers queries, and can be told what to return.
 function fakeArc() {
-  const state = { writes: [], auth: [], queries: [], writeStatus: 204, authStatus: null, authBody: null, queryStatus: 200, queryRetryAfter: null, holdQuery: false, seenTokens: [] };
+  // door: an answer {status, body} Arc's permission check gives every write
+  // before the handler (null: let it through). Past it, an empty body is
+  // refused with 400, as Arc does.
+  const state = { writes: [], emptyWrites: [], verifyHits: 0, door: null, holdEmptyAt: 0, releaseHeld: null, auth: [], queries: [], writeStatus: 204, authStatus: null, authBody: null, queryStatus: 200, queryRetryAfter: null, holdQuery: false, seenTokens: [] };
   let querySeenResolve;
   const querySeen = new Promise((resolve) => { querySeenResolve = resolve; });
   let queryClosedResolve;
@@ -30,12 +33,33 @@ function fakeArc() {
         return;
       }
       if (req.url === '/api/v1/auth/verify') {
+        state.verifyHits++;
         const ok = req.headers.authorization === 'Bearer good';
         res.statusCode = state.authStatus === null ? (ok ? 200 : 401) : state.authStatus;
         res.end(JSON.stringify(state.authBody === null ? (ok ? { valid: true, permissions: ['read', 'write'] } : { valid: false }) : state.authBody));
         return;
       }
       if (req.url === '/api/v1/write/msgpack') {
+        if (body.length === 0) {
+          // An empty write: the door's answer, or Arc's 400 past it. The
+          // holdEmptyAt-th one is recorded but answered only on releaseHeld(),
+          // so a test counts probes without racing the next one.
+          const answer = state.door || { status: 400, body: { error: 'Empty payload' } };
+          state.emptyWrites.push({ db: req.headers['x-arc-database'], status: answer.status, headers: req.headers });
+          const reply = () => {
+            res.statusCode = answer.status;
+            res.end(JSON.stringify(answer.body));
+          };
+          if (state.holdEmptyAt === state.emptyWrites.length) state.releaseHeld = reply;
+          else reply();
+          return;
+        }
+        if (state.door) {
+          state.writes.push({ db: req.headers['x-arc-database'], refused: state.door.status });
+          res.statusCode = state.door.status;
+          res.end(JSON.stringify(state.door.body));
+          return;
+        }
         if (body[0] === 0x1f && body[1] === 0x8b) body = zlib.gunzipSync(body);
         state.writes.push({ db: req.headers['x-arc-database'], payload: decode(body, { useBigInt64: true }) });
         res.statusCode = state.writeStatus;
@@ -201,21 +225,97 @@ test('test connection: a stored token is never sent to a different URL', async (
   other.srv.close();
 });
 
-test('verifyAuth resumes writes only when the token has write or admin permission', async () => {
+const until = async (pred, ms = 5000) => {
+  const t0 = Date.now();
+  while (!pred()) {
+    if (Date.now() - t0 > ms) throw new Error(`condition not met within ${ms} ms`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+const DOOR_403 = { status: 403, body: { success: false, error: 'Permission denied: write required' } };
+
+// #13, Arc 27.01.1 with RBAC: /auth/verify lists the token's own write, but its
+// team grants write nowhere, so the ingest route refuses it.
+test('arc-write: paused by the ingest route, it asks that route again, not /auth/verify, and resends nothing', async () => {
   const arc = await fakeArc();
-  await helper.load(nodes, flow(arc.url), { s1: { token: 'good' } });
-  const server = helper.getNode('s1');
-  assert.strictEqual(await server.verifyAuth(), true);
+  arc.state.door = DOOR_403;
+  arc.state.holdEmptyAt = 3;
+  await helper.load(nodes, flow(arc.url, { _authProbeMs: 40, outputs: 1 }), { s1: { token: 'good' } });
+  const w1 = helper.getNode('w1');
+  const sent = [];
+  const origSend = w1.send.bind(w1);
+  w1.send = (m) => { sent.push(m.payload.action); return origSend(m); };
+  let caught = 0;
+  helper.getNode('h2').on('input', () => caught++);
+  w1.receive({ payload: { v: 1 } });
+  await until(() => arc.state.emptyWrites.length === 3 || arc.state.writes.length > 1);
+  assert.strictEqual(arc.state.writes.length, 1, 'the refused batch was sent again while Arc still refuses the token');
+  assert.strictEqual(arc.state.emptyWrites.length, 3);
+  assert.deepStrictEqual(arc.state.emptyWrites.map((w) => w.db), ['plant', 'plant', 'plant']);
+  const h = arc.state.emptyWrites[0].headers;
+  assert.strictEqual(h['content-length'], '0');
+  assert.strictEqual(h['content-type'], 'application/msgpack');
+  assert.strictEqual(h['content-encoding'], undefined);
+  assert.strictEqual(h.authorization, 'Bearer good');
+  assert.strictEqual(arc.state.verifyHits, 0);
+  assert.deepStrictEqual(sent, ['auth'], 'one results message, for the refused batch');
+  assert.strictEqual(caught, 0);
+  if (arc.state.releaseHeld) arc.state.releaseHeld();
+  arc.srv.close();
+});
+
+// #13, Arc 27.01.1 with RBAC: the token has no write of its own and gets it
+// from a team; /auth/verify never lists it.
+test('arc-write: resumes when the ingest route lets the empty write through, though /auth/verify lists no write', async () => {
+  const arc = await fakeArc();
+  arc.state.door = DOOR_403;
+  arc.state.authBody = { valid: true, permissions: [] };
+  arc.state.holdEmptyAt = 2;
+  await helper.load(nodes, flow(arc.url, { _authProbeMs: 40 }), { s1: { token: 'good' } });
+  const done = new Promise((resolve) => helper.getNode('h1').on('input', resolve));
+  helper.getNode('w1').receive({ payload: { v: 7 } });
+  await until(() => arc.state.emptyWrites.length === 2 || arc.state.verifyHits === 2);
+  arc.state.door = null; // the team's role now grants write
+  if (arc.state.releaseHeld) arc.state.releaseHeld(); // answered 403: asked before the grant
+  await Promise.race([done, new Promise((_, rej) => setTimeout(() => rej(new Error('never resumed: Complete did not fire')), 3000))]);
+  assert.strictEqual(arc.state.writes.length, 2);
+  assert.strictEqual(arc.state.writes[0].refused, 403);
+  assert.deepStrictEqual(arc.state.writes[1].payload.columns.v, [7]);
+  assert.strictEqual(arc.state.emptyWrites.length, 3);
+  assert.strictEqual(arc.state.emptyWrites[2].status, 400);
+  assert.strictEqual(arc.state.verifyHits, 0);
+  arc.srv.close();
+});
+
+test('arc-write: a probe refused for a new reason warns once', async () => {
+  const arc = await fakeArc();
+  arc.state.door = DOOR_403;
+  await helper.load(nodes, flow(arc.url, { _authProbeMs: 30 }), { s1: { token: 'good' } });
+  const w1 = helper.getNode('w1');
+  const warnings = [];
+  const origWarn = w1.warn.bind(w1);
+  w1.warn = (m) => { warnings.push(m); return origWarn(m); };
+  arc.state.holdEmptyAt = 1;
+  w1.receive({ payload: { v: 1 } });
+  await until(() => arc.state.emptyWrites.length === 1);
+  arc.state.door = { status: 401, body: { success: false, error: 'Invalid or expired token' } };
+  arc.state.holdEmptyAt = 4;
+  arc.state.releaseHeld(); // answered 403, like the refused batch: not news
+  await until(() => arc.state.emptyWrites.length === 4);
+  assert.deepStrictEqual(warnings.filter((m) => /still paused/.test(m)), ['Arc write still paused: 401 Invalid or expired token']);
+  arc.state.releaseHeld();
+  arc.srv.close();
+});
+
+test('test connection: says that RBAC team roles decide on Arc 27.01.1 and later', async () => {
+  const arc = await fakeArc();
   arc.state.authBody = { valid: true, permissions: ['read'] };
-  assert.strictEqual(await server.verifyAuth(), false);
-  arc.state.authBody = { token_info: { permissions: 'read, write' } };
-  assert.strictEqual(await server.verifyAuth(), true);
-  arc.state.authBody = { permissions: ['admin'] };
-  assert.strictEqual(await server.verifyAuth(), true);
-  arc.state.authStatus = 404;
-  assert.strictEqual(await server.verifyAuth(), true);
-  arc.state.authStatus = 200;
-  arc.state.authBody = { valid: true };
-  assert.strictEqual(await server.verifyAuth(), false);
+  await helper.load(nodes, [{ id: 's1', type: 'arc-server', url: arc.url }], { s1: { token: 'good' } });
+  const res = (await helper.request().post('/arc-server/test').send({ id: 's1', url: arc.url, token: 'good' })).body;
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(res.message, 'Connected. Token permissions: read (missing write). On Arc 27.01.1 and later, if the token is in an RBAC team, its team roles decide instead.');
+  arc.state.authBody = { valid: true, permissions: ['read', 'write'] };
+  const both = (await helper.request().post('/arc-server/test').send({ id: 's1', url: arc.url, token: 'good' })).body;
+  assert.strictEqual(both.message, 'Connected. Token permissions: read, write. On Arc 27.01.1 and later, if the token is in an RBAC team, its team roles decide instead.');
   arc.srv.close();
 });
