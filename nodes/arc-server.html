@@ -101,5 +101,5 @@ Connection to an Arc server, shared by `arc-write` and `arc-query` nodes.
 
 ### Details
 
-**Test connection** checks `/health` and then the token through `/api/v1/auth/verify`. A saved token is only tested against the URL it was saved with; if you change the URL, type the token again.
+**Test connection** checks `/health` and then the token through `/api/v1/auth/verify`. The permissions it lists are the token's own. On Arc 27.01.1 and later, for a token in an RBAC team that lacks `admin`, the team's roles decide what it may read and write instead, in either direction. A saved token is only tested against the URL it was saved with; if you change the URL, type the token again.
 </script>

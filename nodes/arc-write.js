@@ -86,7 +86,9 @@ module.exports = function (RED) {
         headers: { 'Content-Type': 'application/msgpack', 'x-arc-database': db },
         body,
       }),
-      authProbe: () => server.verifyAuth(),
+      authProbe: (db) => server.probeWrite(db || defaults.database),
+      // Not in the editor: lets node tests probe without waiting a minute.
+      authProbeMs: Math.max(20, num(config._authProbeMs, 60000)),
       onStatus: (s) => {
         latest = s;
         if (statusTimer) return;
@@ -98,6 +100,10 @@ module.exports = function (RED) {
           logOnce(info.reason, () => node.warn(`Arc ${info.database}/${info.measurement}: ${info.reason}`));
         }
         if (resultsOutput) node.send({ topic: info.measurement, payload: info });
+      },
+      // Called while paused, when Arc refuses the probe for a new reason.
+      onProbe: (info) => {
+        logOnce('probe:' + info.reason, () => node.warn(`Arc write still paused: ${info.reason}`));
       },
     });
 

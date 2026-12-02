@@ -6,6 +6,15 @@ const { decode } = require('@msgpack/msgpack');
 const { Writer, GROW_AFTER_MIN, GROW_AFTER_MAX } = require('../lib/writer');
 const { RowTyper } = require('../lib/rows');
 
+// Every writer a test makes is closed after it, pass or fail: a test that
+// throws before its own close() must fail, not keep the file alive on the
+// flush interval.
+const writers = new Set();
+test.afterEach(async () => {
+  for (const w of writers) if (!w.closed) await w.close(50);
+  writers.clear();
+});
+
 function setup(opts, responder) {
   const posts = [];
   const typer = new RowTyper({});
@@ -18,6 +27,7 @@ function setup(opts, responder) {
       return responder(posts.length, decoded);
     },
   }, opts));
+  writers.add(writer);
   const send = (payload, extra) => new Promise((resolve) => {
     const msg = Object.assign({ payload }, extra);
     const t = typer.type(msg, { measurement: 'm', database: 'db' });
@@ -132,41 +142,383 @@ test('a single row over the decompressed-size limit fails instead of splitting f
   }
 });
 
-test('401 pauses and resumes after the auth probe succeeds', async () => {
-  let authOk = false;
-  const { writer, posts, send } = setup({ authProbeMs: 30, authProbe: async () => authOk }, () => (authOk ? ok() : { status: 401, headers: {}, body: Buffer.alloc(0) }));
-  const p = send({ a: 1 });
-  await new Promise((r) => setTimeout(r, 60));
+// The pause (#13). While paused the writer sends an empty write to Arc (the
+// injected authProbe) every authProbeMs; Arc's permission check answers it
+// before the handler, which refuses an empty body with 400.
+const answer = (status, error, headers) => ({ status, headers: headers || {}, body: Buffer.from(error === undefined ? '' : JSON.stringify({ success: false, error })) });
+const doorRefused = () => answer(403, 'Permission denied: write required');
+const unauthorized = () => answer(401, 'Authentication required');
+const emptyPayload = () => answer(400, 'Empty payload');
+const until = async (pred, ms = 3000) => {
+  const t0 = Date.now();
+  while (!pred()) {
+    if (Date.now() - t0 > ms) throw new Error(`condition not met within ${ms} ms`);
+    await new Promise((r) => setTimeout(r, 2));
+  }
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// A probe recorder. `answer` is a function returning the response, or throwing.
+// The holdAt-th probe waits for release() before it answers, so a test can
+// count probes without racing the next tick.
+function prober(first) {
+  const p = { calls: [], answer: first, active: 0, maxActive: 0, gate: null, holdAt: 0, release: () => {} };
+  p.fn = async (db) => {
+    p.calls.push(db);
+    const n = p.calls.length;
+    p.active++;
+    p.maxActive = Math.max(p.maxActive, p.active);
+    try {
+      if (p.holdAt === n) await new Promise((r) => { p.release = r; });
+      if (p.gate) await p.gate;
+      return p.answer();
+    } finally {
+      p.active--;
+    }
+  };
+  return p;
+}
+const written = (posts) => posts.flatMap((p) => p.decoded.columns.a);
+
+test('a door 403 pauses; each probe is one empty write, and no batch is resent while paused', async () => {
+  const probe = prober(doorRefused);
+  const batches = [];
+  probe.holdAt = 4;
+  const { writer, posts, send } = setup({ authProbeMs: 15, authProbe: probe.fn, onBatch: (i) => batches.push(i.action) }, doorRefused);
+  let settled = false;
+  const p = send({ a: 1 }).then((r) => { settled = true; return r; });
+  await until(() => probe.calls.length === 4);
   assert.strictEqual(writer.paused, true);
-  authOk = true;
-  assert.strictEqual(await p, null);
-  assert.ok(posts.length >= 2);
+  assert.strictEqual(posts.length, 1, 'only the refused batch was posted');
+  assert.deepStrictEqual(batches, ['auth']);
+  assert.deepStrictEqual(probe.calls, ['db', 'db', 'db', 'db'], 'the probe names the refused batch\'s database');
+  assert.strictEqual(settled, false);
+  assert.strictEqual(writer.rows, 1);
   await writer.close(100);
+  probe.release();
+  assert.match((await p).message, /still buffered/);
 });
 
-test('403 pauses the batch until the auth probe confirms write access', async () => {
+for (const [name, resumeWith] of [['400 (Arc refused the empty body)', emptyPayload], ['400 in other words', () => answer(400, 'something else')], ['204', ok], ['200', () => answer(200)]]) {
+  test(`a probe answered ${name} resumes; the held rows go once, in order`, async () => {
+    let canWrite = false;
+    const probe = prober(doorRefused);
+    probe.holdAt = 2;
+    const { writer, posts, send } = setup({ authProbeMs: 15, authProbe: probe.fn }, () => (canWrite ? ok() : doorRefused()));
+    try {
+      const first = send(rowsOf(1, 3));
+      await until(() => writer.paused);
+      const second = send(rowsOf(4, 2));
+      await until(() => probe.calls.length === 2);
+      assert.strictEqual(posts.length, 1);
+      probe.answer = () => { canWrite = true; return resumeWith(); };
+      probe.release();
+      assert.strictEqual(await within(first), null);
+      assert.strictEqual(await within(second), null);
+      assert.strictEqual(writer.paused, false);
+      assert.strictEqual(probe.calls.length, 2);
+      assert.strictEqual(posts.length, 2);
+      assert.deepStrictEqual(written(posts.slice(1)), [1, 2, 3, 4, 5]);
+      assert.strictEqual(writer.lastProblem, null);
+    } finally {
+      await writer.close(100);
+    }
+  });
+}
+
+const connRefused = () => { throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED', bodySent: false }); };
+const timedOut = () => { throw Object.assign(new Error('request timed out'), { code: 'ETIMEDOUT', bodySent: true }); };
+for (const [name, stayWith] of [
+  ['401', unauthorized],
+  ['403 at the door', doorRefused],
+  ['403 for one measurement', () => answer(403, 'access denied: no write permission for db.m')],
+  ['403 without a body', () => answer(403)],
+  ['404', () => answer(404)],
+  ['405', () => answer(405)],
+  ['413', () => answer(413)],
+  ['500', () => answer(500, 'x')],
+  ['502', () => answer(502)],
+  ['503 unmarked', () => answer(503, 'Write rejected (server shutting down)')],
+  ['503 hub_unavailable', () => ({ status: 503, headers: {}, body: Buffer.from('{"error":"Permission store unavailable; retry later","reason":"hub_unavailable"}') })],
+  ['503 fenced', () => answer(503, 'x', { 'x-arc-ingest-fenced': '1', 'retry-after': '0' })],
+  ['503 refused', () => answer(503, 'x', { 'x-arc-ingest-refused': 'wal_disk', 'retry-after': '0' })],
+  ['connection refused', connRefused],
+  ['timeout', timedOut],
+]) {
+  test(`a probe answered ${name} keeps the writer paused and sends nothing`, async () => {
+    const probe = prober(stayWith);
+    probe.holdAt = 3;
+    const { writer, posts, send } = setup({ authProbeMs: 10, authProbe: probe.fn }, doorRefused);
+    const p = send({ a: 1 });
+    await until(() => probe.calls.length === 3);
+    assert.strictEqual(writer.paused, true);
+    assert.strictEqual(posts.length, 1);
+    assert.strictEqual(writer.rows, 1);
+    await writer.close(100);
+    probe.release();
+    assert.match((await p).message, /still buffered/);
+  });
+}
+
+test('a 401 pause resumes on the same empty-write answer', async () => {
+  let valid = false;
+  const probe = prober(unauthorized);
+  probe.holdAt = 2;
+  const { writer, posts, send } = setup({ authProbeMs: 15, authProbe: probe.fn }, () => (valid ? ok() : unauthorized()));
+  try {
+    const p = send({ a: 1 });
+    await until(() => probe.calls.length === 2);
+    assert.match(writer.lastProblem, /^auth: 401/);
+    probe.answer = () => { valid = true; return emptyPayload(); };
+    probe.release();
+    assert.strictEqual(await within(p), null);
+    assert.strictEqual(posts.length, 2);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('a new refusal reason while paused is reported once, not on every probe', async () => {
+  const probe = prober(doorRefused);
+  const reports = [];
+  probe.holdAt = 2;
+  const { writer, send } = setup({ authProbeMs: 10, authProbe: probe.fn, onProbe: (i) => reports.push(i) }, doorRefused);
+  const p = send({ a: 1 });
+  await until(() => probe.calls.length === 2);
+  assert.deepStrictEqual(reports, [], 'the same answer as the refused batch is not news');
+  probe.answer = unauthorized;
+  probe.holdAt = 5;
+  probe.release();
+  await until(() => probe.calls.length === 5);
+  assert.deepStrictEqual(reports, [{ database: 'db', status: 401, reason: '401 Authentication required' }]);
+  assert.strictEqual(writer.lastProblem, 'auth: 401 Authentication required');
+  probe.answer = connRefused;
+  probe.holdAt = 8;
+  probe.release();
+  await until(() => probe.calls.length === 8);
+  assert.deepStrictEqual(reports.map((r) => r.reason), ['401 Authentication required', 'ECONNREFUSED']);
+  assert.strictEqual(reports[1].status, 'ECONNREFUSED');
+  await writer.close(100);
+  probe.release();
+  await p;
+});
+
+// Another measurement's batch is in flight when one is refused at the door.
+function twoKeys(otherAnswer) {
+  let release;
+  const gate = new Promise((r) => { release = r; });
   let canWrite = false;
-  const { writer, posts, send } = setup({ authProbeMs: 25, authProbe: async () => canWrite }, () => (
-    canWrite ? ok() : { status: 403, headers: {}, body: Buffer.from('{"success":false,"error":"Permission denied: write required"}') }
-  ));
-  const p = send({ a: 1 });
-  await new Promise((r) => setTimeout(r, 80));
-  assert.strictEqual(writer.paused, true);
-  assert.strictEqual(posts.length, 1, 'the batch is not retried while write access is missing');
-  canWrite = true;
-  assert.strictEqual(await p, null);
-  assert.strictEqual(posts.length, 2);
-  await writer.close(100);
+  const probe = prober(doorRefused);
+  probe.holdAt = 2;
+  const batches = [];
+  const s = setup({ authProbeMs: 15, authProbe: probe.fn, onBatch: (i) => batches.push(`${i.measurement}:${i.action}`) }, async (_, d) => {
+    if (canWrite) return ok();
+    if (d.m === 'x') return doorRefused();
+    await gate;
+    return otherAnswer();
+  });
+  return Object.assign(s, { probe, batches, release, allow: () => { canWrite = true; } });
+}
+
+test('a batch in flight when the pause starts is acknowledged if Arc took it; the writer stays paused', async () => {
+  const t = twoKeys(ok);
+  try {
+    const x = t.send({ rows: [{ a: 1 }], measurement: 'x' });
+    const y = t.send({ rows: [{ a: 2 }], measurement: 'y' });
+    await until(() => t.writer.paused && t.posts.length === 2);
+    t.release();
+    assert.strictEqual(await within(y), null);
+    assert.strictEqual(t.writer.paused, true);
+    t.probe.answer = () => { t.allow(); return emptyPayload(); };
+    t.probe.release();
+    assert.strictEqual(await within(x), null);
+    assert.deepStrictEqual(t.batches, ['x:auth', 'y:ok', 'x:ok']);
+    assert.deepStrictEqual(written(t.posts), [1, 2, 1]);
+  } finally {
+    await t.writer.close(100);
+  }
 });
 
-test('an RBAC 403 for one measurement fails that batch and does not pause the writer', async () => {
-  const { writer, posts, send } = setup({ authProbeMs: 25, authProbe: async () => true }, () => (
+test('a batch in flight refused at the door during a pause is held, without a second pause', async () => {
+  const t = twoKeys(doorRefused);
+  try {
+    const x = t.send({ rows: [{ a: 1 }], measurement: 'x' });
+    const y = t.send({ rows: [{ a: 2 }], measurement: 'y' });
+    await until(() => t.writer.paused && t.posts.length === 2);
+    const timer = t.writer.probeTimer;
+    t.release();
+    await until(() => t.batches.length === 2);
+    assert.strictEqual(t.writer.probeTimer, timer, 'the pause keeps its probe timer');
+    await until(() => t.probe.calls.length === 2);
+    assert.strictEqual(t.probe.maxActive, 1);
+    t.probe.answer = () => { t.allow(); return emptyPayload(); };
+    t.probe.release();
+    assert.deepStrictEqual(await within(Promise.all([x, y])), [null, null]);
+    assert.deepStrictEqual(t.batches.sort(), ['x:auth', 'x:ok', 'y:auth', 'y:ok']);
+    assert.deepStrictEqual(written(t.posts).sort(), [1, 1, 2, 2], 'each row resent exactly once');
+  } finally {
+    await t.writer.close(100);
+  }
+});
+
+test('a door refusal arriving after the writer resumed pauses it again', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const probe = prober(doorRefused);
+  let xRefused = false;
+  const { writer, posts, send } = setup({ authProbeMs: 15, authProbe: probe.fn }, async (_, d) => {
+    if (d.m === 'x' && !xRefused) { xRefused = true; return doorRefused(); }
+    if (d.m === 'y' && posts.filter((p) => p.decoded.m === 'y').length === 1) { await gate; return doorRefused(); }
+    return ok();
+  });
+  try {
+    const x = send({ rows: [{ a: 1 }], measurement: 'x' });
+    const y = send({ rows: [{ a: 2 }], measurement: 'y' });
+    await until(() => writer.paused && posts.length === 2);
+    probe.answer = emptyPayload;
+    assert.strictEqual(await within(x), null);
+    assert.strictEqual(writer.paused, false);
+    const callsAtResume = probe.calls.length;
+    probe.holdAt = callsAtResume + 1;
+    release(); // y's late refusal
+    await until(() => writer.paused);
+    await until(() => probe.calls.length === callsAtResume + 1);
+    probe.release();
+    assert.strictEqual(await within(y), null);
+    assert.deepStrictEqual(posts.map((p) => p.decoded.m), ['x', 'y', 'x', 'y']);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('drop-oldest while paused fails the dropped message; none of its rows is sent after the pause', async () => {
+  let canWrite = false;
+  const probe = prober(doorRefused);
+  const { writer, posts, send } = setup({ maxBufferRows: 2, authProbeMs: 15, authProbe: probe.fn }, () => (canWrite ? ok() : doorRefused()));
+  try {
+    const a = send({ a: 1 });
+    await until(() => writer.paused);
+    const b = send({ a: 2 });
+    const c = send({ a: 3 });
+    const errA = await within(a);
+    assert.match(errA.message, /buffer full/);
+    assert.strictEqual(errA.written, 0);
+    probe.answer = () => { canWrite = true; return emptyPayload(); };
+    assert.deepStrictEqual(await within(Promise.all([b, c])), [null, null]);
+    assert.deepStrictEqual(written(posts), [1, 2, 3]);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('close while paused fails the held rows and stops probing', async () => {
+  const probe = prober(doorRefused);
+  const { writer, send } = setup({ authProbeMs: 30, authProbe: probe.fn }, doorRefused);
+  const p = send({ a: 1 });
+  // Close between probes: at least one has answered, none is in flight.
+  await until(() => probe.calls.length >= 1 && probe.active === 0);
+  const r = await writer.close(1000);
+  assert.strictEqual(r.unsent, 1);
+  assert.match((await p).message, /still buffered/);
+  const calls = probe.calls.length;
+  await sleep(60);
+  assert.strictEqual(probe.calls.length, calls, 'no probe after close');
+  assert.strictEqual(writer.paused, true);
+});
+
+test('a probe answer arriving after close does nothing', async () => {
+  let release;
+  const probe = prober(doorRefused);
+  const statuses = [];
+  const reports = [];
+  const { writer, posts, send } = setup({ authProbeMs: 10, authProbe: probe.fn, onStatus: (s) => statuses.push(s.state), onProbe: (i) => reports.push(i) }, doorRefused);
+  const p = send({ a: 1 });
+  await until(() => writer.paused);
+  probe.gate = new Promise((r) => { release = r; });
+  await until(() => probe.active === 1);
+  await writer.close(100);
+  assert.match((await p).message, /still buffered/);
+  const statusCount = statuses.length;
+  probe.answer = emptyPayload;
+  release();
+  await until(() => probe.active === 0);
+  await sleep(40);
+  assert.strictEqual(posts.length, 1, 'nothing sent after close');
+  assert.strictEqual(statuses.length, statusCount, 'no status after close');
+  assert.deepStrictEqual(reports, []);
+  assert.strictEqual(writer.probeTimer, null);
+  assert.strictEqual(writer.paused, true, 'a 400 after close does not resume');
+  assert.strictEqual(probe.calls.length, 1);
+});
+
+test('a reporting callback that throws does not stop the probes', async () => {
+  const probe = prober(unauthorized);
+  probe.holdAt = 3;
+  let threw = 0;
+  const { writer, send } = setup({ authProbeMs: 10, authProbe: probe.fn, onProbe: () => { threw++; throw new Error('boom'); } }, doorRefused);
+  const p = send({ a: 1 });
+  await until(() => probe.calls.length === 3);
+  assert.strictEqual(threw, 1);
+  assert.strictEqual(writer.paused, true);
+  await writer.close(100);
+  probe.release();
+  await p;
+});
+
+test('while close waits for another batch, a refused probe is not repeated', async () => {
+  let releaseY;
+  const gateY = new Promise((r) => { releaseY = r; });
+  const probe = prober(doorRefused);
+  probe.holdAt = 1;
+  const { writer, send } = setup({ authProbeMs: 15, authProbe: probe.fn }, async (_, d) => {
+    if (d.m === 'x') return doorRefused();
+    await gateY;
+    return ok();
+  });
+  const x = send({ rows: [{ a: 1 }], measurement: 'x' });
+  const y = send({ rows: [{ a: 2 }], measurement: 'y' });
+  await until(() => probe.calls.length === 1);
+  const closing = writer.close(1000); // waits for y
+  probe.release(); // 403: still refused
+  await sleep(80);
+  assert.strictEqual(probe.calls.length, 1, 'probed again while closing');
+  releaseY();
+  await closing;
+  assert.strictEqual(await y, null);
+  assert.match((await x).message, /still buffered/);
+});
+
+test('several refused keys share one pause: one probe at a time', async () => {
+  let canWrite = false;
+  const probe = prober(doorRefused);
+  const { writer, posts, send } = setup({ authProbeMs: 10, maxInFlight: 4, authProbe: probe.fn }, () => (canWrite ? ok() : doorRefused()));
+  try {
+    const ps = ['x', 'y', 'z'].map((m, i) => send({ rows: [{ a: i }], measurement: m }));
+    await until(() => writer.paused && posts.length === 3 && writer.inFlight === 0);
+    probe.gate = sleep(30); // a slow answer must not overlap the next tick
+    probe.holdAt = 4;
+    await until(() => probe.calls.length === 4);
+    assert.strictEqual(probe.maxActive, 1);
+    assert.strictEqual(posts.length, 3);
+    probe.answer = () => { canWrite = true; return emptyPayload(); };
+    probe.release();
+    assert.deepStrictEqual(await within(Promise.all(ps)), [null, null, null]);
+    assert.strictEqual(posts.length, 6);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('a RBAC 403 for one measurement fails that batch and does not pause the writer', async () => {
+  const probe = prober(emptyPayload);
+  const { writer, posts, send } = setup({ authProbeMs: 10, authProbe: probe.fn }, () => (
     { status: 403, headers: {}, body: Buffer.from('{"error":"access denied: no write permission for plant.boiler"}') }
   ));
   const err = await Promise.race([send({ a: 1 }), new Promise((r) => setTimeout(() => r(new Error('still pending: the writer paused')), 1000))]);
   assert.match(err.message, /access denied/);
   assert.strictEqual(writer.paused, false);
   assert.strictEqual(posts.length, 1, 'the refused batch is not resent');
+  await sleep(40);
+  assert.strictEqual(probe.calls.length, 0);
   await writer.close(100);
 });
 
@@ -462,6 +814,52 @@ test('a probe that gets a fenced 503 is resent at the size that fit', async () =
     posts.length = 0;
     assert.strictEqual(await within(send(rowsOf(100, 4))), null);
     assert.deepStrictEqual(sizes(posts), [4, 2, 2]);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+// #13 with #15: a pause keeps the size Arc accepted.
+test('after a pause the held rows go at the kept size', async () => {
+  let door = false;
+  const probe = prober(() => { door = false; return emptyPayload(); });
+  const { writer, posts, send } = setup({ batchSize: 8, flushIntervalMs: 60000, authProbeMs: 15, authProbe: probe.fn }, (_, d) => {
+    if (door) return doorRefused();
+    return d.columns.a.length > 2 ? tooLarge() : ok();
+  });
+  try {
+    // Short of a size probe even after the two batches below.
+    assert.strictEqual(await within(send(rowsOf(1, 2 * (GROW_AFTER_MIN - 3)))), null);
+    posts.length = 0;
+    door = true;
+    assert.strictEqual(await within(send(rowsOf(100, 4))), null);
+    assert.deepStrictEqual(sizes(posts), [2, 2, 2]);
+    assert.strictEqual(probe.calls.length, 1);
+    assert.strictEqual(writer.keys.values().next().value.takeLimit, 2);
+  } finally {
+    await writer.close(100);
+  }
+});
+
+test('a size probe refused at the door resumes at the size that fit', async () => {
+  let door = false;
+  const probe = prober(() => { door = false; return emptyPayload(); });
+  const { writer, posts, send } = setup({ batchSize: 8, flushIntervalMs: 60000, authProbeMs: 15, authProbe: probe.fn }, (_, d) => {
+    if (door && d.columns.a.length === 4) return doorRefused();
+    return d.columns.a.length > 2 && !door ? tooLarge() : ok();
+  });
+  try {
+    // One good batch short of a size probe at 4.
+    assert.strictEqual(await within(send(rowsOf(1, 2 * (GROW_AFTER_MIN - 1)))), null);
+    posts.length = 0;
+    door = true;
+    // 2 fits and starts the size probe at 4, which the door refuses.
+    assert.strictEqual(await within(send(rowsOf(100, 6))), null);
+    assert.deepStrictEqual(sizes(posts), [2, 4, 2, 2]);
+    const key = writer.keys.values().next().value;
+    assert.strictEqual(key.probing, false);
+    assert.strictEqual(key.takeLimit, 2);
+    assert.strictEqual(key.growAfter, GROW_AFTER_MIN, 'a door refusal is not a size refusal');
   } finally {
     await writer.close(100);
   }

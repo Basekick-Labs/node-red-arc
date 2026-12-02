@@ -76,20 +76,18 @@ module.exports = function (RED) {
       }, opts, { headers: node.headers(opts.headers) }));
     };
 
-    // True when the token can write (or the server has auth disabled).
-    node.verifyAuth = async () => {
-      const res = await node.request({ method: 'GET', path: '/api/v1/auth/verify' });
-      if (res.status === 404) return true;
-      if (res.status !== 200) return false;
-      try {
-        const info = JSON.parse(res.body.toString('utf8'));
-        const permissions = info.permissions || (info.token_info && info.token_info.permissions);
-        const list = Array.isArray(permissions) ? permissions : String(permissions || '').split(',');
-        return list.some((permission) => ['write', 'admin'].includes(String(permission).trim().toLowerCase()));
-      } catch (_) {
-        return false;
-      }
-    };
+    // An empty write: Arc checks the token's write permission before the
+    // handler, which refuses an empty body. Asks the ingest route itself
+    // whether the token may write, without sending a row (an RBAC team's grant
+    // on Arc 27.01.1 and later is not in /api/v1/auth/verify). The caller
+    // reads the answer (classifyProbe in lib/retry.js).
+    node.probeWrite = (db) => node.request({
+      method: 'POST',
+      path: '/api/v1/write/msgpack',
+      headers: { 'Content-Type': 'application/msgpack', 'x-arc-database': db },
+      body: Buffer.alloc(0),
+      timeoutMs: Math.min(node.timeoutMs, 10000),
+    });
 
     node.on('close', (done) => {
       closing = true;
@@ -179,8 +177,12 @@ module.exports = function (RED) {
       const missing = ['write', 'read'].filter((p) => !has(p));
       res.json({
         ok: true,
+        // On Arc 27.01.1 and later the roles of a token's RBAC teams decide
+        // what it may do, whatever this list says, unless the list has admin
+        // (rbac_manager.go hasCoarseAdmin); /auth/verify shows only the list.
         message: `Connected. Token permissions: ${list.join(', ') || 'unknown'}` +
-          (missing.length ? ` (missing ${missing.join(' and ')})` : ''),
+          (missing.length ? ` (missing ${missing.join(' and ')})` : '') +
+          '. On Arc 27.01.1 and later, if the token is in an RBAC team and lacks admin, its team roles decide instead.',
       });
     } catch (err) {
       res.json({ ok: false, message: `Cannot reach ${url}: ${err.code || err.message}` });

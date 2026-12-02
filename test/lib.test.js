@@ -6,7 +6,7 @@ const { decode } = require('@msgpack/msgpack');
 const { encodeColumns } = require('../lib/msgpack');
 const { RowTyper, RowError, buildColumns } = require('../lib/rows');
 const { toMicros } = require('../lib/time');
-const { classify } = require('../lib/retry');
+const { classify, classifyProbe } = require('../lib/retry');
 const names = require('../lib/names');
 
 // Wire type of each cell of a column, read from the raw bytes, so a test can
@@ -165,6 +165,56 @@ test('retry classification', () => {
   assert.strictEqual(net('ECONNREFUSED', false).action, 'resend');
   assert.strictEqual(net('ECONNRESET', true).action, 'fail');
   assert.strictEqual(net('ETIMEDOUT', true).action, 'fail');
+});
+
+test('503 hub_unavailable (permission store unreadable at the door) is resent; other 503s are not', () => {
+  const r = (status, headers, body) => classify({ status, headers: headers || {}, body: Buffer.from(body || '') });
+  const hub = r(503, {}, '{"success":false,"error":"Permission store unavailable; retry later","reason":"hub_unavailable"}');
+  assert.strictEqual(hub.action, 'resend');
+  assert.strictEqual(hub.reason, 'refused: hub_unavailable');
+  assert.strictEqual(hub.retryAfterMs, undefined);
+  assert.strictEqual(r(503, { 'retry-after': '2' }, '{"reason":"hub_unavailable"}').retryAfterMs, 2000);
+  assert.strictEqual(r(503, {}, '{"error":"Write rejected (server shutting down)"}').action, 'fail');
+  assert.strictEqual(r(503, {}, '{"reason":"other"}').action, 'fail');
+  assert.strictEqual(r(503, {}, 'hub_unavailable').action, 'fail', 'not JSON');
+  assert.strictEqual(r(503, {}, '{"reason":["hub_unavailable"]}').action, 'fail');
+  assert.strictEqual(r(500, {}, '{"reason":"hub_unavailable"}').action, 'fail', 'only a 503');
+});
+
+test('probe classification: resume only when the empty write got past the permission check', () => {
+  const p = (status, body, headers) => classifyProbe({ status, headers: headers || {}, body: Buffer.from(body || '') });
+  // Past the door: Arc refuses the empty body (any wording), or something accepts it.
+  for (const [status, body] of [[400, '{"error":"Empty payload"}'], [400, ''], [400, '{"error":"reworded by a later Arc"}'], [204, ''], [200, '{}'], [202, '']]) {
+    assert.deepStrictEqual(p(status, body), { resume: true, reason: null }, `${status} ${body}`);
+  }
+  // Not past it, or no answer about the token: stay paused.
+  const stay = [
+    [401, '{"success":false,"error":"Authentication required"}', '401 Authentication required'],
+    [401, '', '401 unauthorized'],
+    [403, '{"success":false,"error":"Permission denied: write required"}', '403 Permission denied: write required'],
+    [403, '{"error":"access denied: no write permission for plant.boiler"}', '403 access denied: no write permission for plant.boiler'],
+    [403, '', '403 forbidden'],
+    [404, '', '404'],
+    [405, 'Method Not Allowed', '405'],
+    [502, '<html><body>Bad gateway, request id 7f3a9c</body></html>', '502'],
+    [403, '{"error":"' + 'x'.repeat(400) + '"}', '403 ' + 'x'.repeat(200)],
+    [413, '', '413'],
+    [500, '{"error":"x"}', '500 x'],
+    [502, '', '502'],
+    [503, '{"error":"Write rejected (server shutting down)"}', '503 Write rejected (server shutting down)'],
+    [503, '{"error":"Permission store unavailable; retry later","reason":"hub_unavailable"}', '503 Permission store unavailable; retry later'],
+    [504, '', '504'],
+    [508, '', '508'],
+  ];
+  for (const [status, body, reason] of stay) assert.deepStrictEqual(p(status, body), { resume: false, reason }, `${status} ${body}`);
+  assert.strictEqual(p(503, '', { 'x-arc-ingest-fenced': '1' }).resume, false);
+  assert.strictEqual(p(503, '', { 'x-arc-ingest-refused': 'wal_disk' }).resume, false);
+  const net = (code, bodySent) => classifyProbe({ error: Object.assign(new Error('boom'), { code, bodySent }) });
+  assert.deepStrictEqual(net('ECONNREFUSED', false), { resume: false, reason: 'ECONNREFUSED' });
+  assert.deepStrictEqual(net('ETIMEDOUT', true), { resume: false, reason: 'ETIMEDOUT' });
+  assert.deepStrictEqual(classifyProbe({ error: new Error('no code') }), { resume: false, reason: 'no code' });
+  assert.deepStrictEqual(classifyProbe(undefined), { resume: false, reason: 'no answer' });
+  assert.deepStrictEqual(classifyProbe(true), { resume: false, reason: 'no answer' });
 });
 
 test('columns named after Object.prototype members are ordinary columns', () => {
