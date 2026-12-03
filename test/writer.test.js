@@ -864,3 +864,71 @@ test('a size probe refused at the door resumes at the size that fit', async () =
     await writer.close(100);
   }
 });
+
+// #6: a message that fails never has rows written after it failed.
+const refused400 = () => answer(400, 'bad row');
+const fenced = () => ({ status: 503, headers: { 'x-arc-ingest-fenced': '1', 'retry-after': '0' }, body: Buffer.alloc(0) });
+
+test('a message refused in its first batch has none of its later rows sent', async () => {
+  const { writer, posts, send } = setup({ batchSize: 2, maxInFlight: 1 }, (n) => (n === 1 ? refused400() : ok()));
+  const err = await within(send(rowsOf(1, 6)));
+  assert.match(err.message, /400 bad row/);
+  assert.strictEqual(err.written, 0);
+  assert.deepStrictEqual(await writer.close(100), { unsent: 0, inFlight: 0 });
+  assert.deepStrictEqual(written(posts), [1, 2], 'only the refused batch was posted');
+});
+
+test('one row over the size limit fails its message; the rows after it are not sent', async () => {
+  const accepted = [];
+  const { writer, send } = setup({ batchSize: 4, maxInFlight: 1 }, (n, d) => {
+    if (d.columns.a.includes(2)) return tooLarge();
+    accepted.push(...d.columns.a);
+    return ok();
+  });
+  const err = await within(send(rowsOf(1, 4)));
+  assert.match(err.message, /413/);
+  assert.strictEqual(err.written, 1);
+  await writer.close(100);
+  assert.deepStrictEqual(accepted, [1]);
+});
+
+test('messages sharing a refused batch all fail; another message behind it is written whole', async () => {
+  // A=[1] and B=[2,3] share the refused batch [1,2]; B's row 3 is buffered
+  // behind it, next to C=[4].
+  const { writer, posts, send } = setup({ batchSize: 2, maxInFlight: 1, flushIntervalMs: 100000 }, (n) => (n === 1 ? refused400() : ok()));
+  const a = send([{ a: 1 }]);
+  const b = send(rowsOf(2, 2));
+  const c = send([{ a: 4 }]);
+  const [errA, errB] = await within(Promise.all([a, b]));
+  assert.ok(errA && errB);
+  writer.flush();
+  assert.strictEqual(await within(c), null);
+  assert.deepStrictEqual(written(posts), [1, 2, 4]);
+  assert.strictEqual(writer.rows, 0);
+  assert.strictEqual(writer.bytes, 0);
+  assert.deepStrictEqual(await writer.close(100), { unsent: 0, inFlight: 0 });
+});
+
+for (const [name, first, extra] of [
+  ['a fenced 503', fenced, {}],
+  ['a 413', tooLarge, {}],
+  ['a door 403', doorRefused, { authProbeMs: 15 }],
+]) {
+  test(`a message dropped as the oldest while its batch is in flight is not resent after ${name}`, async () => {
+    let probe;
+    if (extra.authProbeMs) probe = prober(emptyPayload);
+    const opts = Object.assign({ batchSize: 2, maxInFlight: 1, maxBufferRows: 3 }, extra, probe ? { authProbe: probe.fn } : {});
+    const { writer, posts, send } = setup(opts, (n) => (n === 1 ? first() : ok()));
+    try {
+      // A=[1,2,3]: [1,2] goes out at once and 3 waits. B=[4,5,6] needs room,
+      // so A is dropped while [1,2] is still in flight.
+      const a = send(rowsOf(1, 3));
+      const b = send(rowsOf(4, 3));
+      assert.match((await within(a)).message, /buffer full/);
+      assert.strictEqual(await within(b), null);
+      assert.deepStrictEqual(written(posts.slice(1)), [4, 5, 6], 'no row of A after its failure');
+    } finally {
+      await writer.close(100);
+    }
+  });
+}
