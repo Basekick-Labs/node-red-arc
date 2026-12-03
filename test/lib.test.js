@@ -37,8 +37,7 @@ function wireTypes(buf, columnName) {
 function encodeMsg(typer, msg, defaults) {
   const t = typer.type(msg, defaults || { measurement: 'm', database: 'db' });
   t.commit();
-  const { groups } = t;
-  const g = groups[0];
+  const g = t.group;
   return encodeColumns(g.measurement, buildColumns(g.rows));
 }
 
@@ -72,8 +71,8 @@ test('type lock: a later value of another type is nulled by default', () => {
   typer.type({ payload: { v: 1.5 } }, { measurement: 'm' }).commit();
   const r = typer.type({ payload: { v: 'N/A', ok: true } }, { measurement: 'm' });
   assert.strictEqual(r.warnings.length, 1);
-  assert.strictEqual(r.groups[0].rows[0].cells.has('v'), false);
-  assert.strictEqual(r.groups[0].rows[0].cells.get('ok').cell, true);
+  assert.strictEqual(r.group.rows[0].cells.has('v'), false);
+  assert.strictEqual(r.group.rows[0].cells.get('ok').cell, true);
 });
 
 test('type lock: reject-row rejects the message', () => {
@@ -87,7 +86,7 @@ test('a rejected message does not lock types', () => {
   assert.throws(() => typer.type({ payload: [{ v: 'x' }, { _bad: 1 }] }, { measurement: 'm' }), RowError);
   const r = typer.type({ payload: { v: 2 } }, { measurement: 'm' });
   assert.strictEqual(r.warnings.length, 0);
-  assert.strictEqual(r.groups[0].rows[0].cells.get('v').kind, 'float');
+  assert.strictEqual(r.group.rows[0].cells.get('v').kind, 'float');
 });
 
 test('missing cells are nil; all-nil columns are left out', () => {
@@ -101,8 +100,8 @@ test('missing cells are nil; all-nil columns are left out', () => {
 
 test('rows without time get distinct increasing microseconds', () => {
   const typer = new RowTyper({});
-  const { groups } = typer.type({ payload: [{ a: 1 }, { a: 2 }, { a: 3 }] }, { measurement: 'm' });
-  const ts = groups[0].rows.map((r) => r.timeUs);
+  const { group } = typer.type({ payload: [{ a: 1 }, { a: 2 }, { a: 3 }] }, { measurement: 'm' });
+  const ts = group.rows.map((r) => r.timeUs);
   assert.ok(ts[0] < ts[1] && ts[1] < ts[2]);
 });
 
@@ -241,7 +240,7 @@ test('sanitizeNames collisions are rejected, integerColumns match raw names', ()
   const typer = new RowTyper({ sanitizeNames: true, integerColumns: ['line.no'] });
   assert.throws(() => typer.type({ payload: { 'a.b': 1, a_b: 2 } }, { measurement: 'm' }), /same column/);
   const r = typer.type({ payload: { 'line.no': 3 } }, { measurement: 'm' });
-  assert.strictEqual(r.groups[0].rows[0].cells.get('line_no').kind, 'int');
+  assert.strictEqual(r.group.rows[0].cells.get('line_no').kind, 'int');
 });
 
 test('locks are not taken until commit', () => {
