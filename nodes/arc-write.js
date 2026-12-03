@@ -139,7 +139,7 @@ module.exports = function (RED) {
         }
       });
       // Column types are fixed only by messages the buffer accepted.
-      if (writer.enqueue(typed.groups, handle)) typed.commit();
+      if (writer.enqueue(typed.group, handle)) typed.commit();
       if (msg.flush === true) writer.flush();
     });
 

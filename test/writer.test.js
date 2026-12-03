@@ -32,7 +32,7 @@ function setup(opts, responder) {
     const msg = Object.assign({ payload }, extra);
     const t = typer.type(msg, { measurement: 'm', database: 'db' });
     const h = writer.handle((err) => resolve(err ? Object.assign(err, { written: h.written }) : null));
-    if (writer.enqueue(t.groups, h)) t.commit();
+    if (writer.enqueue(t.group, h)) t.commit();
   });
   return { writer, posts, send };
 }
@@ -48,7 +48,7 @@ test('done only after 204; batches across messages', async () => {
   await writer.close(100);
 });
 
-test('a message spanning two measurements completes after both batches', async () => {
+test('messages to two measurements each complete after their own batch', async () => {
   const { writer, posts, send } = setup({}, ok);
   const err = await send({ a: 1 }, { measurement: 'x' }).then(() => send({ rows: [{ b: 1 }], measurement: 'y' }));
   assert.strictEqual(err, null);
