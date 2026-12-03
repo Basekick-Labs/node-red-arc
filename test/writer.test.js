@@ -932,3 +932,21 @@ for (const [name, first, extra] of [
     }
   });
 }
+
+test('a settle callback that flushes at once sends none of the failed message\'s rows', async () => {
+  // Node-RED can deliver Catch synchronously, and a resend flow re-enters the
+  // writer from there: the failed message's rows must be gone by then.
+  const posts = [];
+  const typer = new RowTyper({});
+  const writer = new Writer({ batchSize: 2, maxInFlight: 1, flushIntervalMs: 100000,
+    post: async (db, body) => { posts.push(decode(body, { useBigInt64: true }).columns.a); return posts.length === 1 ? refused400() : ok(); } });
+  writers.add(writer);
+  const t = typer.type({ payload: rowsOf(1, 6) }, { measurement: 'm', database: 'db' });
+  const err = await within(new Promise((resolve) => {
+    const h = writer.handle((e) => { writer.flush(); resolve(e); });
+    writer.enqueue(t.group, h);
+  }));
+  assert.ok(err);
+  await writer.close(100);
+  assert.deepStrictEqual(posts.flat(), [1, 2]);
+});
