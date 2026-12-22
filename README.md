@@ -18,6 +18,8 @@ Full documentation: [Arc](https://docs.basekick.net/arc/integrations/node-red/) 
 | **arc write** | Buffers rows per measurement and sends them to `/api/v1/write/msgpack` in batches. |
 | **arc query** | Runs SQL and returns the rows. |
 
+**On Basekick:** the arc-server node's token is your Arc database's own token. It's shown when the database is created or its credentials rotated, and `basekick db get` names the file it was saved in (`credential.saved`). Your Basekick account token isn't it: Arc answers 401 to it. See [Which token?](https://basekick.ai/docs/databases#which-token).
+
 ## Writing
 
 Every value is a column — there are no tags or fields.
